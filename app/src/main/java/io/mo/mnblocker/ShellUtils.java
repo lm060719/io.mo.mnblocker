@@ -94,14 +94,19 @@ final class ShellUtils {
     }
 
     static boolean isDisableSafeMode() {
+        return flagExistsForApp(DISABLE_SAFE_MODE_FILE);
+    }
+
+    private static boolean flagExistsForApp(String path) {
         try {
-            if (new File(DISABLE_SAFE_MODE_FILE).exists()) {
+            if (new File(path).isFile()) {
                 return true;
             }
-            if (missIsConclusive(DISABLE_SAFE_MODE_FILE)) {
+            if (missIsConclusive(path)) {
                 return false;
             }
-            return runSu("test -f '" + DISABLE_SAFE_MODE_FILE + "'").exitCode == 0;
+            ShellResult result = runSu("test -f '" + path + "' && echo PRESENT");
+            return result.confirms("PRESENT");
         } catch (Throwable t) {
             return false;
         }
@@ -133,7 +138,8 @@ final class ShellUtils {
      */
     static boolean clearSafeMode() {
         try {
-            return runSu("rm -f '" + SAFE_MODE_FILE + "'").exitCode == 0;
+            ShellResult result = runSu("rm -f '" + SAFE_MODE_FILE + "' && echo CLEARED");
+            return result.confirms("CLEARED");
         } catch (Throwable t) {
             return false;
         }
@@ -152,20 +158,7 @@ final class ShellUtils {
      * there. If the directory is readable, exists() is authoritative.
      */
     static boolean isSafeModeTripped() {
-        if (isDisableSafeMode()) {
-            return false;
-        }
-        try {
-            if (new File(SAFE_MODE_FILE).exists()) {
-                return true;
-            }
-            if (missIsConclusive(SAFE_MODE_FILE)) {
-                return false; // readable dir + no flag file => genuinely not tripped
-            }
-            return runSu("test -f '" + SAFE_MODE_FILE + "'").exitCode == 0;
-        } catch (Throwable t) {
-            return false;
-        }
+        return flagExistsForApp(SAFE_MODE_FILE) && !isDisableSafeMode();
     }
 
     // ---- debug logging helpers (used by DebugActivity) ---------------------
@@ -318,7 +311,7 @@ final class ShellUtils {
         return new ShellResult(code, out.text(), err.text());
     }
 
-    private static final class ShellResult {
+    static final class ShellResult {
         final int exitCode;
         final String stdout;
         @SuppressWarnings("unused")
@@ -328,6 +321,10 @@ final class ShellUtils {
             this.exitCode = exitCode;
             this.stdout = stdout;
             this.stderr = stderr;
+        }
+
+        boolean confirms(String marker) {
+            return exitCode == 0 && marker.equals(stdout.trim());
         }
     }
 

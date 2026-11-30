@@ -148,9 +148,7 @@ public final class MainActivity extends Activity
     private final Set<String> selected = new LinkedHashSet<>();
     private int sortMode = SORT_BY_APP;
     private boolean multiSelectMode;
-    // Safe-mode state is read via su (the app uid cannot stat /data/system
-    // directly), so it is cached here and refreshed on load / manual refresh
-    // rather than probed on every refreshStatus() call.
+    // Last hook report, refreshed off the main thread on resume and manual refresh.
     private boolean safeModeCached;
     /**
      * Whether a hook is actually live in system_server, read alongside safe mode
@@ -436,6 +434,7 @@ public final class MainActivity extends Activity
                 getString(R.string.action_refresh), v ->
                 {
                     reloadChannelsAndOverrides();
+                    reloadHookStatus();
                     renderList();
                     say(getString(R.string.toast_refreshed), false);
                 });
@@ -867,11 +866,8 @@ public final class MainActivity extends Activity
         new AlertDialog.Builder(this)
                 .setTitle(getString(R.string.safe_mode_close_button))
                 .setMessage(getString(R.string.safe_mode_dialog_message))
-                .setPositiveButton(getString(R.string.safe_mode_confirm), (d, w) -> new Thread(() ->
-                {
-                    boolean ok = ShellUtils.clearSafeMode();
-                    runOnUiThread(() ->
-                    {
+                .setPositiveButton(getString(R.string.safe_mode_confirm), (d, w) ->
+                    Bg.load(this, ShellUtils::clearSafeMode, ok -> {
                         if (!ok)
                         {
                             say(getString(R.string.safe_mode_clear_failed), true);
@@ -881,8 +877,7 @@ public final class MainActivity extends Activity
                         refreshStatus();
                         Haptics.confirm(contentFrame);
                         say(getString(R.string.safe_mode_cleared_toast), false);
-                    });
-                }).start())
+                    }))
                 .setNegativeButton(getString(R.string.action_cancel), null)
                 .show();
     }
@@ -1164,6 +1159,7 @@ public final class MainActivity extends Activity
             reloadChannelsAndOverrides();
         }
         lastKnownMode = mode;
+        reloadHookStatus();
 
         refreshStatus();
         renderList();
@@ -1291,17 +1287,23 @@ public final class MainActivity extends Activity
         refreshStats();
     }
 
-    /**
-     * Reload the detected channels, the per-channel overrides and the safe-mode
-     * flag.
-     *
-     * Root mode: all three live under /data/system and may need su, so they
-     * are read together on one background pass and applied when they land.
-     * Root-free mode: channels come from the app-private RootFreeChannelStore,
-     * overrides from mnblocker_prefs directly, and safe mode (a root-hook-only
-     * concept — see SafetyManager) is always false. Still dispatched through
-     * Bg for a uniform code path, even though none of this needs su.
-     */
+    private void reloadHookStatus()
+    {
+        if (rootFree())
+        {
+            safeModeCached = false;
+            hookStateCached = null;
+            return;
+        }
+        Bg.load(this, HookAliveStore::readForApp, hook ->
+        {
+            if (rootFree()) return;
+            safeModeCached = Boolean.TRUE.equals(hook.safeMode);
+            hookStateCached = hook.state;
+            refreshStatus();
+        });
+    }
+
     private void reloadChannelsAndOverrides()
     {
         final String prefOverrides = prefs().getString(RegexConfig.KEY_OVERRIDES, "");
@@ -1314,17 +1316,12 @@ public final class MainActivity extends Activity
             {
                 s.channels = RootFreeChannelStore.readAll(MainActivity.this);
                 s.overridesJson = prefOverrides;
-                s.safeMode = false;
-                // No hook to be alive in this mode; the listener reports itself.
-                s.hookState = null;
             }
             else
             {
                 s.channels = DetectedChannelsStore.readAllFromDiskForApp();
                 ConfigFileStore.ConfigSnapshot disk = ConfigFileStore.readForApp();
                 s.overridesJson = disk.hasValue ? disk.overrides : prefOverrides;
-                s.safeMode = ShellUtils.isSafeModeTripped();
-                s.hookState = HookAliveStore.readForApp();
             }
             return s;
         }, s ->
@@ -1354,8 +1351,6 @@ public final class MainActivity extends Activity
                 }
             }
 
-            safeModeCached = s.safeMode;
-            hookStateCached = s.hookState;
             selected.retainAll(keySet());
             refreshStatus();
 
@@ -1394,8 +1389,6 @@ public final class MainActivity extends Activity
     {
         List<ChannelRecord> channels;
         String overridesJson;
-        boolean safeMode;
-        HookAliveStore.State hookState;
     }
 
     /**

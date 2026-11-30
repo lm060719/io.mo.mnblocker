@@ -2,12 +2,17 @@ package io.mo.mnblocker;
 
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.times;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.mockito.MockedStatic;
 
 public final class SafetyManagerTest {
     @Rule
@@ -22,15 +27,32 @@ public final class SafetyManagerTest {
     }
 
     @Test
-    public void defaultProtectionTripsOnThirdDeathAndSurvivesRestart() {
+    public void reportsDeferredStartupThenClearAndRuntimeTrip() throws Exception {
+        assertTrue(tripFlag().createNewFile());
+        SafetyManager safety = new SafetyManager(tmp.getRoot());
+        try (MockedStatic<HookAliveStore> beacon = mockStatic(HookAliveStore.class)) {
+            safety.startReportingToApp();
+            beacon.verify(() -> HookAliveStore.mark(true));
+            assertTrue(tripFlag().delete());
+            safety.syncFromDisk();
+            beacon.verify(() -> HookAliveStore.mark(false));
+            for (int i = 0; i < 3; i++) safety.onSystemUiDied("handleAppDiedLocked");
+            beacon.verify(() -> HookAliveStore.mark(true), times(2));
+        }
+    }
+
+    @Test
+    public void defaultProtectionTripsOnThirdDeathAndSurvivesRestart() throws Exception {
         SafetyManager safety = new SafetyManager(tmp.getRoot());
         assertTrue(safety.hookingAllowed());
-        safety.onSystemUiDied();
-        safety.onSystemUiDied();
+        safety.onSystemUiDied("appDiedLocked");
+        safety.onSystemUiDied("appDiedLocked");
         assertTrue(safety.hookingAllowed());
-        safety.onSystemUiDied();
+        safety.onSystemUiDied("appDiedLocked");
         assertFalse(safety.hookingAllowed());
         assertTrue(tripFlag().exists());
+        assertTrue(new String(Files.readAllBytes(tripFlag().toPath()), StandardCharsets.UTF_8)
+                .contains("process=com.android.systemui | observed_by=ActivityManagerService#appDiedLocked"));
         assertTrue(new SafetyManager(tmp.getRoot()).isSafeMode());
     }
 
@@ -49,7 +71,7 @@ public final class SafetyManagerTest {
         assertTrue(disableFlag().createNewFile());
         SafetyManager safety = new SafetyManager(tmp.getRoot());
         for (int i = 0; i < 10; i++) {
-            safety.onSystemUiDied();
+            safety.onSystemUiDied("appDiedLocked");
         }
         assertTrue(safety.hookingAllowed());
         assertFalse(tripFlag().exists());
@@ -68,29 +90,29 @@ public final class SafetyManagerTest {
         assertTrue(tripFlag().delete());
         assertTrue(disableFlag().delete());
         assertFalse(safety.syncFromDisk());
-        safety.onSystemUiDied();
-        safety.onSystemUiDied();
+        safety.onSystemUiDied("appDiedLocked");
+        safety.onSystemUiDied("appDiedLocked");
         assertTrue(safety.hookingAllowed());
-        safety.onSystemUiDied();
+        safety.onSystemUiDied("appDiedLocked");
         assertTrue(safety.isSafeMode());
     }
 
     @Test
     public void togglingProtectionResetsCrashWindowEvenBeforeObserverRuns() throws Exception {
         SafetyManager safety = new SafetyManager(tmp.getRoot());
-        safety.onSystemUiDied();
-        safety.onSystemUiDied();
+        safety.onSystemUiDied("appDiedLocked");
+        safety.onSystemUiDied("appDiedLocked");
         assertTrue(disableFlag().createNewFile());
-        safety.onSystemUiDied();
+        safety.onSystemUiDied("appDiedLocked");
         assertFalse(tripFlag().exists());
         for (int i = 0; i < 5; i++) {
-            safety.onSystemUiDied();
+            safety.onSystemUiDied("appDiedLocked");
         }
         assertTrue(disableFlag().delete());
-        safety.onSystemUiDied();
-        safety.onSystemUiDied();
+        safety.onSystemUiDied("appDiedLocked");
+        safety.onSystemUiDied("appDiedLocked");
         assertTrue(safety.hookingAllowed());
-        safety.onSystemUiDied();
+        safety.onSystemUiDied("appDiedLocked");
         assertTrue(safety.isSafeMode());
     }
 
@@ -98,11 +120,11 @@ public final class SafetyManagerTest {
     public void clearingTripStartsFreshCrashWindow() {
         SafetyManager safety = new SafetyManager(tmp.getRoot());
         for (int i = 0; i < 3; i++) {
-            safety.onSystemUiDied();
+            safety.onSystemUiDied("appDiedLocked");
         }
         assertTrue(tripFlag().delete());
         assertFalse(safety.syncFromDisk());
-        safety.onSystemUiDied();
+        safety.onSystemUiDied("appDiedLocked");
         assertTrue(safety.hookingAllowed());
     }
 }

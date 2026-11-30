@@ -84,6 +84,7 @@ final class NotificationHook {
                     + "inert). Clearing " + HookLogger.DIR + "/" + SAFE_MODE_FILE_NAME
                     + " re-enables them without a reboot.");
         }
+        safety.startReportingToApp();
     }
 
     /**
@@ -124,10 +125,6 @@ final class NotificationHook {
             }
         }
         hooksInstalled = true;
-        // Tell the settings UI, in the only way the two processes can talk, that
-        // a hook of this version is actually live. Deliberately placed after the
-        // guard above, so the beacon means "hooks are in", not "install() ran".
-        HookAliveStore.mark();
         HookLogger.i("NotificationHook hooks installed for package=" + lpparam.packageName);
     }
 
@@ -757,7 +754,7 @@ final class NotificationHook {
             try {
                 String processName = extractProcessName(param.args);
                 if (SYSTEMUI_PKG.equals(processName)) {
-                    safety.onSystemUiDied();
+                    safety.onSystemUiDied(param.method.getName());
                 }
             } catch (Throwable t) {
                 HookLogger.e("appDeathCallback error", t);

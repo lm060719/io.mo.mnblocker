@@ -3,7 +3,6 @@ package io.mo.mnblocker;
 import android.os.SystemClock;
 
 import java.io.File;
-import java.io.FileWriter;
 
 /**
  * Liveness beacon for the Xposed hook, written in system_server and read by the
@@ -16,8 +15,8 @@ import java.io.FileWriter;
  * reboot. That is the same lie the root-free banner used to tell by reporting on
  * the notification-access grant instead of the actual binding.
  *
- * So the hook drops a beacon when its hooks go in: the wall clock at that moment
- * and the module version it was built from. The UI then distinguishes:
+ * The framework hook publishes its timestamp, module version and effective
+ * safe-mode state at startup and whenever protection trips or clears.
  *
  *  - no beacon, or one written before this boot -> the hook did not load this
  *    boot (module off, scope unticked, or not rebooted since install)
@@ -61,16 +60,11 @@ final class HookAliveStore {
     // ------------------------------------------------------------------
 
     /** Drop the beacon. Never throws — this runs inside system_server. */
-    static void mark() {
+    static void mark(boolean safeMode) {
         try {
             HookLogger.ensureDir();
-            File f = new File(FILE);
-            try (FileWriter fw = new FileWriter(f, false)) {
-                fw.write(System.currentTimeMillis() + "\n" + BuildConfig.VERSION_NAME);
-            }
-            // The settings app is a different uid and only ever reads this.
-            //noinspection ResultOfMethodCallIgnored
-            f.setReadable(true, false);
+            HookSnapshotFile.write(new File(FILE), System.currentTimeMillis() + "\n"
+                    + BuildConfig.VERSION_NAME + "\nsafe_mode=" + (safeMode ? "1" : "0") + "\n");
         } catch (Throwable t) {
             HookLogger.e("Failed to write hook liveness beacon", t);
         }
@@ -84,29 +78,49 @@ final class HookAliveStore {
      * Read the beacon and judge it. Blocking (may spawn su) — call off the main
      * thread, via {@link Bg}.
      */
-    static State readForApp() {
-        String raw = readRaw();
+    static Snapshot readForApp() {
+        Snapshot hook = parse(readRaw(), System.currentTimeMillis() - SystemClock.elapsedRealtime());
+        if (hook.safeMode != null) return hook;
+        return new Snapshot(hook.state, ShellUtils.isSafeModeTripped());
+    }
+
+    static final class Snapshot {
+        final State state;
+        // Older versions wrote only the timestamp and version.
+        final Boolean safeMode;
+
+        Snapshot(State state, Boolean safeMode) {
+            this.state = state;
+            this.safeMode = safeMode;
+        }
+    }
+
+    static Snapshot parse(String raw, long bootWall) {
         if (raw == null) {
-            return State.NOT_LOADED;
+            return new Snapshot(State.NOT_LOADED, null);
         }
 
         String[] lines = raw.trim().split("\n");
         long written;
         try {
             written = Long.parseLong(lines[0].trim());
-        } catch (Throwable t) {
-            return State.NOT_LOADED; // unreadable beacon is no beacon
+        } catch (NumberFormatException e) {
+            return new Snapshot(State.NOT_LOADED, null);
         }
 
-        long bootWall = System.currentTimeMillis() - SystemClock.elapsedRealtime();
         if (written < bootWall - BOOT_SLACK_MS) {
-            return State.NOT_LOADED; // left over from an earlier boot
+            return new Snapshot(State.NOT_LOADED, null);
         }
 
         String version = lines.length > 1 ? lines[1].trim() : "";
-        return BuildConfig.VERSION_NAME.equals(version)
-                ? State.ALIVE
-                : State.VERSION_MISMATCH;
+        State state = BuildConfig.VERSION_NAME.equals(version) ? State.ALIVE : State.VERSION_MISMATCH;
+        Boolean safeMode = null;
+        // Liveness tolerates clock skew; corroborate a possibly pre-boot safety state with the flag.
+        if (written >= bootWall && lines.length > 2) {
+            if ("safe_mode=1".equals(lines[2].trim())) safeMode = true;
+            if ("safe_mode=0".equals(lines[2].trim())) safeMode = false;
+        }
+        return new Snapshot(state, safeMode);
     }
 
     /**

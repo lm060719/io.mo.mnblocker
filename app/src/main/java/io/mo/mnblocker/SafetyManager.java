@@ -42,6 +42,7 @@ final class SafetyManager {
     private final Deque<Long> systemUiDeaths = new ArrayDeque<>();
     private volatile boolean safeModeTripped;
     private boolean safeModeDisabled;
+    private boolean reportingToApp;
 
     SafetyManager() {
         this(new File(HookLogger.DIR));
@@ -67,6 +68,12 @@ final class SafetyManager {
         return safeModeTripped;
     }
 
+    /** Only system_server publishes, after installation or an intentional safe-mode deferral. */
+    synchronized void startReportingToApp() {
+        reportingToApp = true;
+        HookAliveStore.mark(safeModeTripped);
+    }
+
     /**
      * Re-read the on-disk flag into the in-memory state. Called when the flag
      * file changes at runtime (e.g. the settings app cleared it), so hooks can
@@ -82,6 +89,7 @@ final class SafetyManager {
         safeModeDisabled = disabled;
         if (onDisk != safeModeTripped) {
             safeModeTripped = onDisk;
+            if (reportingToApp) HookAliveStore.mark(onDisk);
             HookLogger.i("Safe mode flag re-synced from disk: "
                     + (onDisk ? "tripped" : "cleared"));
         }
@@ -92,7 +100,7 @@ final class SafetyManager {
      * Report that the SystemUI process died. Called from the AMS hook.
      * Synchronized: AMS can report deaths from several threads.
      */
-    synchronized void onSystemUiDied() {
+    synchronized void onSystemUiDied(String methodName) {
         // Read the override here too so a delayed observer cannot auto-trip
         // protection after the user has disabled it.
         if (readFlag(disableFlagFile) != safeModeDisabled) {
@@ -115,7 +123,8 @@ final class SafetyManager {
 
         if (restartsInWindow > MAX_RESTARTS && !safeModeTripped) {
             tripSafeMode("SystemUI restarted " + restartsInWindow
-                    + " times within " + (WINDOW_MS / 1000) + "s");
+                    + " times within " + (WINDOW_MS / 1000) + "s"
+                    + " | process=com.android.systemui | observed_by=ActivityManagerService#" + methodName);
         }
     }
 
@@ -124,6 +133,7 @@ final class SafetyManager {
         HookLogger.e("!!! SAFE MODE TRIPPED !!! reason=" + reason
                 + " — disabling all notification hooks now and on next boot.", null);
         writeFlag(reason);
+        if (reportingToApp) HookAliveStore.mark(true);
     }
 
     // ----- flag file persistence -----

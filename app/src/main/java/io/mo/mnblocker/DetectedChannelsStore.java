@@ -5,21 +5,23 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileWriter;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /**
  * The list of notification channels the hook has seen.
  *
  * Direction: hook (system_server) -> app UI.
  *
- * The hook side keeps a live in-memory map and re-writes the whole JSON file on
- * every change ({@link #record}). The app side just reads the file
- * ({@link #readAllFromDisk}) whenever the user opens the screen or taps refresh.
+ * The hook updates its in-memory map immediately and batches disk writes.
+ * The app reads the most recently published snapshot.
  *
  * File: /data/system/mnblocker/detected_channels.json
  * It is made world-readable so the module app (a different uid) can read it.
@@ -31,12 +33,24 @@ final class DetectedChannelsStore {
     private static final String FILE = HookLogger.DIR + "/detected_channels.json";
     /** Hard cap so a misbehaving device cannot grow the file without bound. */
     private static final int MAX_ENTRIES = 1000;
+    private static final long FLUSH_DELAY_MS = 500;
 
     // ---- hook-side live state ----
     private final LinkedHashMap<String, ChannelRecord> live = new LinkedHashMap<>();
+    private final File file;
+    private final ScheduledExecutorService writer;
+    private boolean flushPending;
     private boolean loadedFromDisk;
 
-    DetectedChannelsStore() {}
+    DetectedChannelsStore() {
+        this(new File(FILE), Executors.newSingleThreadScheduledExecutor(
+                r -> new Thread(r, "MNBlocker-channel-writer")));
+    }
+
+    DetectedChannelsStore(File file, ScheduledExecutorService writer) {
+        this.file = file;
+        this.writer = writer;
+    }
 
     /**
      * Record (insert or update) a channel and persist. Called from the hook.
@@ -44,13 +58,18 @@ final class DetectedChannelsStore {
      */
     synchronized void record(ChannelRecord r) {
         ensureLoaded();
-        ChannelRecord prev = live.get(r.key());
+        String key = r.key();
+        ChannelRecord prev = live.get(key);
         if (prev != null && prev.importance == r.importance && prev.regexMatched == r.regexMatched
-                && prev.name.equals(r.name) && prev.desc.equals(r.desc)) return;
+                && prev.name.equals(r.name) && prev.desc.equals(r.desc)) {
+            // A lookup which started before this observation must not prune it.
+            live.put(key, r);
+            return;
+        }
 
         // Re-insert at the end so most-recently-seen sorts last by insertion.
-        live.remove(r.key());
-        live.put(r.key(), r);
+        live.remove(key);
+        live.put(key, r);
 
         // Trim oldest if we somehow exceed the cap.
         while (live.size() > MAX_ENTRIES) {
@@ -58,34 +77,43 @@ final class DetectedChannelsStore {
             live.remove(oldest);
         }
 
-        flush();
+        scheduleFlush(FLUSH_DELAY_MS);
+    }
+
+    /** Only prune records from the lookup snapshot, preserving newer observations. */
+    synchronized void removeMissing(List<ChannelRecord> records) {
+        boolean changed = false;
+        for (ChannelRecord r : records) {
+            if (live.remove(r.key(), r)) changed = true;
+        }
+        if (changed) scheduleFlush(FLUSH_DELAY_MS);
+    }
+
+    // Caller holds the store lock. The first change sets the deadline even in a sustained burst.
+    private void scheduleFlush(long delayMs) {
+        if (flushPending) return;
+        flushPending = true;
+        writer.schedule(this::flush, delayMs, TimeUnit.MILLISECONDS);
     }
 
     private void flush() {
+        List<ChannelRecord> records;
+        synchronized (this) {
+            records = new ArrayList<>(live.values());
+            flushPending = false;
+        }
         try {
-            HookLogger.ensureDir();
             JSONArray arr = new JSONArray();
-            for (ChannelRecord r : live.values()) {
+            for (ChannelRecord r : records) {
                 arr.put(r.toJson());
             }
-            File f = new File(FILE);
-            try (FileWriter fw = new FileWriter(f, false)) {
-                fw.write(arr.toString());
-            }
-            // make readable by the module app (different uid)
-            //noinspection ResultOfMethodCallIgnored
-            f.setReadable(true, false);
+            HookSnapshotFile.write(file, arr.toString());
         } catch (Throwable t) {
             HookLogger.e("Failed to persist detected channels", t);
+            synchronized (this) {
+                scheduleFlush(30_000);
+            }
         }
-    }
-
-    /**
-     * Read the persisted list. Safe to call from either side.
-     * Returns an empty list on any error.
-     */
-    static List<ChannelRecord> readAllFromDisk() {
-        return parse(readNormal(FILE));
     }
 
     /**
@@ -109,16 +137,13 @@ final class DetectedChannelsStore {
     }
 
     private static String readNormal(String path) {
-        try {
-            File f = new File(path);
-            if (!f.exists() || !f.canRead()) {
-                return null;
-            }
-            byte[] buf = new byte[(int) f.length()];
-            try (FileInputStream fis = new FileInputStream(f)) {
-                int n = fis.read(buf);
-                return n > 0 ? new String(buf, 0, n, "UTF-8") : "";
-            }
+        try (InputStreamReader reader = new InputStreamReader(new FileInputStream(path),
+                StandardCharsets.UTF_8)) {
+            StringBuilder text = new StringBuilder();
+            char[] buffer = new char[4096];
+            int n;
+            while ((n = reader.read(buffer)) != -1) text.append(buffer, 0, n);
+            return text.toString();
         } catch (Throwable t) {
             return null;
         }
@@ -151,31 +176,7 @@ final class DetectedChannelsStore {
 
     private void ensureLoaded() {
         if (loadedFromDisk) return;
-        for (ChannelRecord prev : readAllFromDisk()) live.put(prev.key(), prev);
+        for (ChannelRecord prev : parse(readNormal(file.getPath()))) live.put(prev.key(), prev);
         loadedFromDisk = true;
-    }
-
-    /** Replace the whole file (used by the UI's "clear list" if ever needed). */
-    static boolean clear() {
-        try {
-            File f = new File(FILE);
-            if (f.exists()) {
-                try (FileWriter fw = new FileWriter(f, false)) {
-                    fw.write("[]");
-                }
-            }
-            return true;
-        } catch (Throwable t) {
-            return false;
-        }
-    }
-
-    @SuppressWarnings("unused")
-    static Map<String, ChannelRecord> indexByKey() {
-        Map<String, ChannelRecord> m = new LinkedHashMap<>();
-        for (ChannelRecord r : readAllFromDisk()) {
-            m.put(r.key(), r);
-        }
-        return m;
     }
 }

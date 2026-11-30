@@ -1,14 +1,19 @@
 package io.mo.mnblocker;
 
 import android.app.NotificationChannel;
+import android.content.Context;
+import android.content.pm.PackageManager;
 import android.os.FileObserver;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Parcel;
-import java.util.HashSet;
+import android.os.UserHandle;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Set;
+import java.util.Map;
 import de.robv.android.xposed.XposedHelpers;
 
 /** Explicit configuration writes, outside query callbacks and on a dedicated system thread. */
@@ -60,15 +65,32 @@ final class ChannelConfigReconciler {
                     XposedHelpers.findClass("android.app.INotificationManager$Stub", null), "asInterface", binder);
             Object activityThread = XposedHelpers.callStaticMethod(
                     XposedHelpers.findClass("android.app.ActivityThread", null), "currentActivityThread");
-            Object context = XposedHelpers.callMethod(activityThread, "getSystemContext");
-            Object pm = XposedHelpers.callMethod(context, "getPackageManager");
+            Context context = (Context) XposedHelpers.callMethod(activityThread, "getSystemContext");
+            Map<Integer, PackageManager> managers = new HashMap<>();
+            managers.put(0, context.getPackageManager());
             // Snapshot before calling NMS; query observation may update detected, never vice versa.
-            Set<String> visited = new HashSet<>();
+            Map<String, List<ChannelRecord>> byOwner = new LinkedHashMap<>();
             for (ChannelRecord r : detected.snapshot()) {
-                if (r.userId < 0 || !visited.add(r.pkg + "|" + r.userId)) continue;
+                if (r.userId < 0) continue;
+                byOwner.computeIfAbsent(r.pkg + "|" + r.userId, key -> new ArrayList<>()).add(r);
+            }
+            for (List<ChannelRecord> records : byOwner.values()) {
+                ChannelRecord r = records.get(0);
                 try {
-                    // Resolve current UID, not an app id cached before reinstall.
-                    int uid = (Integer) XposedHelpers.callMethod(pm, "getPackageUidAsUser", r.pkg, r.userId);
+                    PackageManager pm = managers.computeIfAbsent(r.userId, id -> {
+                        Object user = XposedHelpers.callStaticMethod(UserHandle.class, "of", id);
+                        Context userContext = (Context) XposedHelpers.callMethod(context, "createContextAsUser", user, 0);
+                        return userContext.getPackageManager();
+                    });
+                    int uid;
+                    try {
+                        uid = pm.getApplicationInfo(r.pkg, PackageManager.MATCH_DIRECT_BOOT_AWARE
+                                | PackageManager.MATCH_DIRECT_BOOT_UNAWARE).uid;
+                    } catch (PackageManager.NameNotFoundException missing) {
+                        detected.removeMissing(records);
+                        HookLogger.d("Pruned uninstalled package " + r.pkg + " for user " + r.userId);
+                        continue;
+                    }
                     if (uid < 0 || uid / 100000 != r.userId) continue;
                     Object slice = XposedHelpers.callMethod(service, "getNotificationChannelsForPackage",
                             r.pkg, uid, false);
