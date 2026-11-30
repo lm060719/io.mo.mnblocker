@@ -10,8 +10,8 @@ android {
         applicationId "io.mo.mnblocker"
         minSdk 24            // Android 7.0 — NotificationChannel API starts at 26, lower kept for legacy install
         targetSdk 34
-        versionCode 13
-        versionName "1.2.6.1"
+        versionCode 14
+        versionName "1.2.7"
     }
 
     // CI signing (.github/workflows/build-release.yml). Only active when the
